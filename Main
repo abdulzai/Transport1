@@ -1,0 +1,114 @@
+import os, stat, textwrap, zipfile
+from pathlib import Path
+
+repo_root = Path("/mnt/data/ot-to-aws-watermark-repo")
+(repo_root / "scripts").mkdir(parents=True, exist_ok=True)
+
+bootstrap_sh = textwrap.dedent("""
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="abdulzai/Transport"
+ENV_NAME="dev"
+
+# --- Inputs (edit these) ---
+AWS_ROLE_TO_ASSUME="${AWS_ROLE_TO_ASSUME:-arn:aws:iam::123456789012:role/github-oidc-transport}"
+AWS_REGION="${AWS_REGION:-us-east-1}"
+TF_VAR_PROJECT_NAME="${TF_VAR_PROJECT_NAME:-otbridge}"
+TF_VAR_KINESIS_STREAM_NAME="${TF_VAR_KINESIS_STREAM_NAME:-your-stream}"
+TF_VAR_KINESIS_STREAM_ARN="${TF_VAR_KINESIS_STREAM_ARN:-arn:aws:kinesis:us-east-1:123456789012:stream/your-stream}"
+TF_VAR_KMS_KEY_ARN="${TF_VAR_KMS_KEY_ARN:-arn:aws:kms:us-east-1:123456789012:key/your-kms-key-id}"
+
+echo "==> Checking GitHub CLI and login"
+command -v gh >/dev/null 2>&1 || { echo "gh CLI not found. Install from https://cli.github.com/"; exit 1; }
+gh auth status || gh auth login
+
+echo "==> Creating/ensuring GitHub Environment: ${ENV_NAME}"
+gh api \
+  --method PUT \
+  -H "Accept: application/vnd.github+json" \
+  "/repos/${REPO}/environments/${ENV_NAME}" \
+  -f wait_timer=0 >/dev/null
+
+echo "==> Setting environment SECRET: AWS_ROLE_TO_ASSUME"
+printf "%s" "${AWS_ROLE_TO_ASSUME}" | gh secret set AWS_ROLE_TO_ASSUME --env "${ENV_NAME}" --repo "${REPO}" --body -
+
+echo "==> Setting environment VARIABLES"
+gh variable set AWS_REGION --env "${ENV_NAME}" --repo "${REPO}" --body "${AWS_REGION}"
+gh variable set TF_VAR_PROJECT_NAME --env "${ENV_NAME}" --repo "${REPO}" --body "${TF_VAR_PROJECT_NAME}"
+gh variable set TF_VAR_KINESIS_STREAM_NAME --env "${ENV_NAME}" --repo "${REPO}" --body "${TF_VAR_KINESIS_STREAM_NAME}"
+gh variable set TF_VAR_KINESIS_STREAM_ARN  --env "${ENV_NAME}" --repo "${REPO}" --body "${TF_VAR_KINESIS_STREAM_ARN}"
+gh variable set TF_VAR_KMS_KEY_ARN         --env "${ENV_NAME}" --repo "${REPO}" --body "${TF_VAR_KMS_KEY_ARN}"
+
+echo "==> Dispatching Deploy (Terraform) workflow"
+# Prefer file name; fallback to name if needed
+if gh workflow view ".github/workflows/terraform-deploy.yml" --repo "${REPO}" >/dev/null 2>&1; then
+  gh workflow run ".github/workflows/terraform-deploy.yml" --repo "${REPO}" -f environment="${ENV_NAME}"
+else
+  gh workflow run "Deploy (Terraform)" --repo "${REPO}" -f environment="${ENV_NAME}"
+fi
+
+echo "==> Waiting for latest run to complete (this may take several minutes)"
+RUN_ID=$(gh run list --repo "${REPO}" --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run watch "${RUN_ID}" --repo "${REPO}"
+
+echo "==> Fetching job summary (terraform outputs)"
+gh run view "${RUN_ID}" --repo "${REPO}" --log
+
+echo "==> Done. Save your Step Functions ARN from the summary as a repo variable SFN_ARN (optional)."
+""")
+
+triggers_sh = textwrap.dedent("""
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="abdulzai/Transport"
+ENV_NAME="dev"
+SFN_ARN_INPUT="${1:-}"
+
+echo "==> Checking gh"
+command -v gh >/dev/null 2>&1 || { echo "gh CLI not found."; exit 1; }
+
+if [ -z "${SFN_ARN_INPUT}" ]; then
+  echo "No ARN provided; will rely on vars.SFN_ARN at repo/env level."
+fi
+
+echo "==> Triggering Run Backfill workflow"
+if gh workflow view ".github/workflows/run-backfill.yml" --repo "${REPO}" >/dev/null 2>&1; then
+  if [ -n "${SFN_ARN_INPUT}" ]; then
+    gh workflow run ".github/workflows/run-backfill.yml" --repo "${REPO}" -f sfn_arn="${SFN_ARN_INPUT}"
+  else
+    gh workflow run ".github/workflows/run-backfill.yml" --repo "${REPO}"
+  fi
+else
+  if [ -n "${SFN_ARN_INPUT}" ]; then
+    gh workflow run "Run Backfill" --repo "${REPO}" -f sfn_arn="${SFN_ARN_INPUT}"
+  else
+    gh workflow run "Run Backfill" --repo "${REPO}"
+  fi
+fi
+
+echo "==> Watching the run"
+RUN_ID=$(gh run list --repo "${REPO}" --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run watch "${RUN_ID}" --repo "${REPO}"
+gh run view "${RUN_ID}" --repo "${REPO}" --log
+""")
+
+scripts_dir = repo_root / "scripts"
+( scripts_dir / "bootstrap_github_ci.sh").write_text(bootstrap_sh)
+( scripts_dir / "triggers.sh").write_text(triggers_sh)
+
+# Make executable
+for p in [scripts_dir / "bootstrap_github_ci.sh", scripts_dir / "triggers.sh"]:
+    os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+# Zip updated repo
+zip_path = "/mnt/data/ot-to-aws-watermark-repo-with-actions-scripts.zip"
+if os.path.exists(zip_path):
+    os.remove(zip_path)
+with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+    for p in repo_root.rglob("*"):
+        if p.is_file():
+            z.write(p, arcname=str(p.relative_to(repo_root.parent)))
+
+zip_path
